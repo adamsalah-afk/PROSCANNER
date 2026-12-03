@@ -74,18 +74,6 @@
     .duplicate { background: #7f1d1d; color: #f87171; }
     .loading { background: #422006; color: #facc15; }
 
-    .direct-link-btn {
-      display: inline-block;
-      margin: 6px auto 10px;
-      padding: 9px 14px;
-      border-radius: 8px;
-      background: #334155;
-      color: #fff;
-      text-decoration: none;
-      font-size: 0.9rem;
-      border: 1px solid #64748b;
-    }
-
     #camera-box {
       width: 100%;
       max-width: 420px;
@@ -191,10 +179,6 @@
 
   <div id="status" class="loading">טוען נתונים קיימים מהגיליון...</div>
 
-  <a id="direct-script-link" class="direct-link-btn" href="https://script.google.com/a/macros/team-li.me/s/AKfycbxFMiXSd0pH0o0Z5xrXuuAaMA-LsLv62tEkQxrLStnWcudrBO3232fXjyiHvBJafkVdFw/exec" target="_blank" rel="noopener noreferrer">
-    פתיחת קישור Apps Script ישירות (לבדיקת התחברות)
-  </a>
-
   <div id="camera-box">
     <button id="start-live-btn" onclick="startLiveCamera()">הפעל לייב</button>
     <video id="live-video" playsinline muted autoplay></video>
@@ -224,7 +208,6 @@
     let lastScanTime = 0;
     let isSending = false;
     let codesLoaded = false;
-    let authBlocked = false;
 
     let eolCount = 0;
     let fixedCount = 0;
@@ -236,6 +219,38 @@
     let barcodeDetector = null;
     let html5QrCode = null;
     let audioCtx = null;
+
+    function hasAppsScriptBridge() {
+      return Boolean(window.google && google.script && google.script.run);
+    }
+
+    function callServer(action, payload) {
+      if (hasAppsScriptBridge()) {
+        return new Promise((resolve, reject) => {
+          const runner = google.script.run
+            .withSuccessHandler(res => resolve(res))
+            .withFailureHandler(err => reject(err));
+
+          if (action === 'getExisting') {
+            runner.getAllState();
+          } else if (action === 'addCode') {
+            runner.addCodeEntry(payload.code, payload.statusType);
+          } else {
+            reject(new Error('פעולה לא מוכרת'));
+          }
+        });
+      }
+
+      return fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(Object.assign({ action: action }, payload || {}))
+      }).then(async res => {
+        if (!res.ok) throw new Error('שגיאת רשת (' + res.status + ')');
+        const txt = await res.text();
+        return JSON.parse(txt);
+      });
+    }
 
     function playBeep(ok) {
       try {
@@ -291,35 +306,7 @@
 
       if (codesLoaded) {
         const activeCount = currentMode === 'Fixed' ? fixedCount : eolCount;
-        if (authBlocked) {
-          updateStatus(`מצב: ${currentMode} | גישת Sheets חסומה (401) – התחבר ל-team-li.me`, 'duplicate');
-        } else {
-          updateStatus(`מצב: ${currentMode} (${activeCount}) | מוכן לסריקת QR`, 'ready');
-        }
-      }
-    }
-
-    async function postToApi(payload) {
-      const res = await fetch(API_URL, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const err = new Error(`שגיאת רשת (${res.status})`);
-        err.status = res.status;
-        throw err;
-      }
-
-      const text = await res.text();
-      try {
-        return JSON.parse(text);
-      } catch (e) {
-        const err = new Error('השרת החזיר דף התחברות במקום נתונים (ודא התחברות ל-team-li.me)');
-        err.status = 401;
-        throw err;
+        updateStatus(`מצב: ${currentMode} (${activeCount}) | מוכן לסריקת QR`, 'ready');
       }
     }
 
@@ -352,14 +339,12 @@
       updateStatus(`שומר "${code}" כ-${modeToSave}...`, 'loading');
 
       try {
-        const result = await postToApi({
-          action: 'addCode',
+        const result = await callServer('addCode', {
           code: code,
           statusType: modeToSave
         });
 
         isSending = false;
-        authBlocked = false;
 
         if (!result || !result.ok) {
           playBeep(false);
@@ -393,12 +378,7 @@
       } catch (err) {
         isSending = false;
         playBeep(false);
-        if (err && err.status === 401) {
-          authBlocked = true;
-          updateStatus('חסימת הרשאה (401): פתח את הקישור למעלה והתחבר לחשבון team-li.me', 'duplicate');
-        } else {
-          updateStatus('שגיאת תקשורת: ' + (err && err.message ? err.message : err), 'duplicate');
-        }
+        updateStatus('שגיאת תקשורת: ' + (err && err.message ? err.message : err), 'duplicate');
       }
     }
 
@@ -510,16 +490,15 @@
 
     async function loadExistingCodes() {
       try {
-        const data = await postToApi({ action: 'getExisting' });
-        authBlocked = false;
+        const data = await callServer('getExisting');
         scannedSet.clear();
         const eolList = (data && data.eolCodes) || [];
         const fixedList = (data && data.fixedCodes) || [];
         eolList.forEach(c => scannedSet.add(String(c).trim()));
         fixedList.forEach(c => scannedSet.add(String(c).trim()));
 
-        eolCount = eolList.length;
-        fixedCount = fixedList.length;
+        eolCount = typeof data.eolCount === 'number' ? data.eolCount : eolList.length;
+        fixedCount = typeof data.fixedCount === 'number' ? data.fixedCount : fixedList.length;
         refreshCountsUI();
         codesLoaded = true;
 
@@ -527,12 +506,7 @@
         updateStatus(`מוכן לסריקת QR | מצב: ${currentMode} (${activeCount})`, 'ready');
       } catch (err) {
         codesLoaded = true;
-        if (err && err.status === 401) {
-          authBlocked = true;
-          updateStatus('שגיאת הרשאה (401): לחץ על הכפתור למטה להתחברות ל-team-li.me ואז רענן', 'duplicate');
-        } else {
-          updateStatus('שגיאה בטעינת נתונים: ' + (err && err.message ? err.message : err), 'duplicate');
-        }
+        updateStatus('שגיאה בטעינת נתונים: ' + (err && err.message ? err.message : err), 'duplicate');
       }
     }
 
